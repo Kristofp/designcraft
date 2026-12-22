@@ -3233,4 +3233,47 @@ fn dotted_stroke_uses_three_weight_pitch_and_corner_fit() {
         let s = uncompressed(&d, PdfOptions::default());
         assert!(s.contains("[0 9]0 d"), "{align:?} dotted rectangle should use uniform [0 9]0 d in:\n{s}");
     }
+
+    // Long path of ordinary weight, thin long path (600 pt @ 0.01 pt), and non-origin short
+    // segment (500..500.8 @ 0.25 pt): endpoint nudge stays within dot radius while n * pitch <= f32 len.
+    for (x0, x1, weight) in [(0.0_f64, 1000.0_f64, 3.0_f64), (0.0, 600.0, 0.01), (500.0, 500.8, 0.25)] {
+        let mut d = Document::new(&NewDocument::default());
+        let lid = d.default_layer();
+        let mut seg = Item::new(
+            ItemId(d.alloc()),
+            lid,
+            Shape::GraphicLine,
+            line(designcraft_geom::Point::new(x0, 100.0), designcraft_geom::Point::new(x1, 100.0)),
+        );
+        seg.stroke = Stroke { weight, kind: StrokeType::Dotted, ..Default::default() };
+        d.insert_item(SpreadRef::Doc(0), seg, None).unwrap();
+        let s = uncompressed(&d, PdfOptions::default());
+        let pitch_str = s.split("1 J[0 ").nth(1).and_then(|rest| rest.split(']').next()).expect("expected dash array on dotted line");
+        let pitch: f64 = pitch_str.parse().expect("numeric pitch");
+        let drawn_len = f64::from(x1 as f32 - x0 as f32);
+        let n = (drawn_len / (3.0 * weight)).round().max(1.0);
+        assert!(pitch * n <= drawn_len, "end dot dropped for ({x0}..{x1}, w={weight}): {n} * {pitch} > {drawn_len}");
+        assert!(
+            drawn_len - pitch * n <= 0.5 * weight,
+            "end dot displaced beyond radius for ({x0}..{x1}, w={weight}): {} > {}",
+            drawn_len - pitch * n,
+            0.5 * weight
+        );
+    }
+}
+
+#[test]
+fn dotted_polyline_with_zero_length_trimmed_segment_does_not_hang_or_emit_zero_pitch() {
+    use designcraft_doc::{Shape, Stroke, StrokeType};
+    let mut d = Document::new(&NewDocument::default());
+    let lid = d.default_layer();
+    let mut poly = designcraft_geom::BezPath::new();
+    poly.move_to((500.0, 100.0));
+    poly.line_to((500.0 + 1.0 / 32768.0, 100.0));
+    poly.line_to((500.0 + 2.0 / 32768.0, 100.0));
+    let mut item = Item::new(ItemId(d.alloc()), lid, Shape::Path, designcraft_geom::PathData::from_bezpath(&poly));
+    item.stroke = Stroke { weight: 1.0 / 196608.0, kind: StrokeType::Dotted, ..Default::default() };
+    d.insert_item(SpreadRef::Doc(0), item, None).unwrap();
+    let s = uncompressed(&d, PdfOptions::default());
+    assert!(!s.contains("[0 0]"), "zero dash pitch must never be emitted:\n{s}");
 }

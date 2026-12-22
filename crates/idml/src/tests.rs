@@ -7738,3 +7738,225 @@ fn object_style_import_warns_when_gradient_feather_is_dropped_from_reusable_styl
     assert!(gf.on);
     assert!((gf.midpoint - 0.87).abs() < 1e-6, "{gf:?}");
 }
+
+#[test]
+fn exported_styles_and_designmap_conform_to_relaxng_rules() {
+    let mut d = Document::new(&NewDocument::default());
+    let mut styles = (*d.styles).clone();
+    styles.paragraph.push(designcraft_doc::ParagraphStyle {
+        name: "Body".into(),
+        based_on: None,
+        next_style: None,
+        para: designcraft_doc::ParaAttrs::default(),
+        chars: CharAttrs::default(),
+        shortcut: String::new(),
+    });
+    styles.character.push(designcraft_doc::CharacterStyle {
+        name: "Accent".into(),
+        based_on: None,
+        chars: CharAttrs {
+            ruby: Some("ru".into()),
+            conditions: Some(vec!["Cond".into()]),
+            glyph_form: Some(String::new()),
+            positional_form: Some(String::new()),
+            underline_color: Some("[Black]".into()),
+            strikethrough_weight: Some(Some(1.5)),
+            strikethrough_offset: Some(Some(3.0)),
+            strikethrough_color: Some("[Black]".into()),
+            strikethrough_tint: Some(0.5),
+            ..Default::default()
+        },
+        shortcut: String::new(),
+    });
+    styles.character.push(designcraft_doc::CharacterStyle {
+        name: "ResetUnderline".into(),
+        based_on: Some("Accent".into()),
+        chars: CharAttrs { underline_color: Some(String::new()), ..Default::default() },
+        shortcut: String::new(),
+    });
+    d.styles = std::sync::Arc::new(styles);
+    d.xref_formats
+        .push(designcraft_doc::XrefFormat { name: "PartialColon".into(), definition: "(<partialPara delim=\":\" includeDelim=\"true\" />)".into() });
+    let sid = designcraft_doc::StoryId(1);
+    d.stories
+        .insert(sid, std::sync::Arc::new(designcraft_doc::Story::with_text(sid, "Hello", ParaFormat { style: "Body".into(), ..Default::default() })));
+    d.story_mut(sid).unwrap().chars = vec![designcraft_doc::CharRun {
+        len: 5,
+        format: designcraft_doc::CharFormat {
+            style: "Accent".into(),
+            over: CharAttrs { ruby: Some("hi".into()), conditions: Some(vec!["Cond".into()]), ..Default::default() },
+        },
+    }];
+
+    let bytes = export_idml(&d);
+    let styles_xml = zip_text(&bytes, "Resources/Styles.xml");
+    let styles_root = crate::xml::parse(styles_xml.as_bytes()).unwrap();
+
+    // Check root ParagraphStyle ([No paragraph style]).
+    let root_ps = styles_root
+        .find("RootParagraphStyleGroup")
+        .unwrap()
+        .find_all("ParagraphStyle")
+        .find(|e| e.get("Self") == Some("ParagraphStyle/$ID/[No paragraph style]"))
+        .unwrap();
+
+    for forbidden in [
+        "AppliedNumberingList",
+        "UnderlineColor",
+        "StrikeThruWeight",
+        "StrikeThruOffset",
+        "StrikeThruColor",
+        "StrikeThruTint",
+        "StrikeThroughColor",
+        "RubyFlag",
+        "RubyString",
+        "AppliedConditions",
+        "KinsokuType",
+        "ParagraphJustification",
+        "GlyphForm",
+        "PositionalForm",
+    ] {
+        assert!(root_ps.get(forbidden).is_none(), "forbidden/empty attr {forbidden} on root ParagraphStyle");
+    }
+    for attr in ["StrikeThroughWeight", "StrikeThroughOffset", "StrikeThroughTint"] {
+        assert!(root_ps.get(attr).is_some(), "expected attr {attr} on root ParagraphStyle");
+    }
+    let props = root_ps.find("Properties").unwrap();
+    assert!(props.find("AppliedNumberingList").is_some(), "AppliedNumberingList must be a Properties child");
+    assert!(props.find("UnderlineColor").is_some(), "UnderlineColor must be a Properties child");
+    assert!(props.find("StrikeThroughColor").is_some(), "StrikeThroughColor must be a Properties child");
+    assert!(props.find("Mojikumi").is_none(), "empty Mojikumi must not be emitted");
+    assert!(props.find("AllNestedLineStyles").is_none(), "AllNestedLineStyles must not be emitted");
+
+    // Check CharacterStyle: no RubyFlag/RubyString/AppliedConditions/UnderlineColor/StrikeThru*/empty enums.
+    let accent_cs =
+        styles_root.find("RootCharacterStyleGroup").unwrap().find_all("CharacterStyle").find(|e| e.get("Name") == Some("Accent")).unwrap();
+    for forbidden in [
+        "RubyFlag",
+        "RubyString",
+        "AppliedConditions",
+        "UnderlineColor",
+        "StrikeThruColor",
+        "StrikeThruWeight",
+        "StrikeThruOffset",
+        "StrikeThruTint",
+        "StrikeThroughColor",
+        "GlyphForm",
+        "PositionalForm",
+    ] {
+        assert!(accent_cs.get(forbidden).is_none(), "forbidden/empty attr {forbidden} on CharacterStyle");
+    }
+    assert_eq!(accent_cs.get("StrikeThroughWeight"), Some("1.5"));
+    assert_eq!(accent_cs.get("StrikeThroughOffset"), Some("3"));
+    assert_eq!(accent_cs.get("StrikeThroughTint"), Some("50"));
+    let cs_props = accent_cs.find("Properties").unwrap();
+    assert!(cs_props.find("UnderlineColor").is_some());
+    assert!(cs_props.find("StrikeThroughColor").is_some());
+
+    // Story ranges still emit RubyFlag, RubyString, AppliedConditions.
+    let story_xml = zip_text(&bytes, "Stories/");
+    assert!(story_xml.contains(r#"RubyFlag="1""#));
+    assert!(story_xml.contains(r#"RubyString="hi""#));
+    assert!(story_xml.contains(r#"AppliedConditions="Condition/Cond""#));
+
+    // designmap.xml: all BuildingBlock BlockType values must be in Adobe's BuildingBlockTypes_EnumValue.
+    let designmap_xml = zip_text(&bytes, "designmap.xml");
+    let dm_root = crate::xml::parse(designmap_xml.as_bytes()).unwrap();
+    const VALID_BLOCK_TYPES: &[&str] = &[
+        "CustomStringBuildingBlock",
+        "FileNameBuildingBlock",
+        "ChapterNumberBuildingBlock",
+        "PageNumberBuildingBlock",
+        "FullParagraphBuildingBlock",
+        "ParagraphNumberBuildingBlock",
+        "ParagraphTextBuildingBlock",
+        "BookmarkNameBuildingBlock",
+    ];
+    for fmt in dm_root.find_all("CrossReferenceFormat") {
+        for block in fmt.find_all("BuildingBlock") {
+            let bt = block.get("BlockType").unwrap_or("");
+            assert!(VALID_BLOCK_TYPES.contains(&bt), "invalid BlockType {bt:?}");
+        }
+    }
+
+    // Round-trip preserves strikethrough/underline options, Accent/ResetUnderline styles, and partialPara format.
+    let back = import_idml(&bytes).unwrap();
+    let accent = back.styles.char_style("Accent").unwrap();
+    assert_eq!(accent.chars.strikethrough_weight, Some(Some(1.5)));
+    assert_eq!(accent.chars.strikethrough_offset, Some(Some(3.0)));
+    assert_eq!(accent.chars.strikethrough_tint, Some(0.5));
+    assert_eq!(accent.chars.strikethrough_color.as_deref(), Some("[Black]"));
+    assert_eq!(accent.chars.underline_color.as_deref(), Some("[Black]"));
+    let reset = back.styles.char_style("ResetUnderline").unwrap();
+    assert_eq!(reset.chars.underline_color.as_deref(), Some(""));
+    assert_eq!(back.xref_format("PartialColon").unwrap().definition, "(<partialPara delim=\":\" includeDelim=\"true\" />)");
+}
+
+#[test]
+fn xref_format_import_preserves_delimiter_and_aligns_unknown_blocks() {
+    let dm_special = DESIGNMAP.replace(
+        "</Document>",
+        r#"<CrossReferenceFormat Self="xf0" Name="SpecialDelim" AppliedCharacterStyle="n">
+            <BuildingBlock Self="xf0b0" BlockType="UnknownFutureBlock" AppliedCharacterStyle="n"/>
+            <BuildingBlock Self="xf0b1" BlockType="ParagraphTextBuildingBlock" AppliedCharacterStyle="n" CustomText="$ID/" AppliedDelimiter="&gt;&amp;" IncludeDelimiter="true"/>
+        </CrossReferenceFormat></Document>"#,
+    );
+    let special_doc = import_idml(&zip_files(&[
+        ("designmap.xml", &dm_special),
+        ("Resources/Graphic.xml", GRAPHIC),
+        ("Resources/Styles.xml", STYLES),
+        ("Resources/Preferences.xml", PREFS),
+        ("MasterSpreads/MasterSpread_m1.xml", MASTER),
+        ("Spreads/Spread_sp1.xml", SPREAD),
+        ("Stories/Story_s1.xml", STORY),
+    ]))
+    .unwrap();
+    let def = &special_doc.xref_format("SpecialDelim").unwrap().definition;
+    assert_eq!(def, r#"<partialPara delim=">&" includeDelim="true" />"#);
+    let values = designcraft_doc::xref::XrefValues { para: "Intro >& rest".into(), ..Default::default() };
+    assert_eq!(designcraft_doc::xref::expand(def, &values), "Intro >&");
+}
+
+#[test]
+fn style_supplied_ruby_and_conditions_survive_roundtrip_without_style_attrs() {
+    let mut d = Document::new(&NewDocument::default());
+    let mut styles = (*d.styles).clone();
+    styles.paragraph.push(designcraft_doc::ParagraphStyle {
+        name: "RubyPara".into(),
+        based_on: None,
+        next_style: None,
+        para: designcraft_doc::ParaAttrs::default(),
+        chars: CharAttrs { ruby: Some("para_ru".into()), conditions: Some(vec!["ParaCond".into()]), ..Default::default() },
+        shortcut: String::new(),
+    });
+    styles.character.push(designcraft_doc::CharacterStyle {
+        name: "RubyChar".into(),
+        based_on: None,
+        chars: CharAttrs { ruby: Some("char_ru".into()), conditions: Some(vec!["CharCond".into()]), ..Default::default() },
+        shortcut: String::new(),
+    });
+    d.styles = std::sync::Arc::new(styles);
+    d.conditions.push(designcraft_doc::Condition { name: "ParaCond".into(), color: [255, 0, 0], visible: true });
+    d.conditions.push(designcraft_doc::Condition { name: "CharCond".into(), color: [0, 0, 255], visible: true });
+    let sid = designcraft_doc::StoryId(1);
+    let mut story = designcraft_doc::Story::with_text(sid, "AB", ParaFormat { style: "RubyPara".into(), ..Default::default() });
+    story.chars = vec![
+        designcraft_doc::CharRun { len: 1, format: designcraft_doc::CharFormat::default() },
+        designcraft_doc::CharRun { len: 1, format: designcraft_doc::CharFormat { style: "RubyChar".into(), ..Default::default() } },
+    ];
+    d.stories.insert(sid, std::sync::Arc::new(story));
+
+    let bytes = export_idml(&d);
+    let styles_xml = zip_text(&bytes, "Resources/Styles.xml");
+    assert!(!styles_xml.contains("RubyFlag") && !styles_xml.contains("RubyString") && !styles_xml.contains("AppliedConditions"));
+
+    let back = import_idml(&bytes).unwrap();
+    let s = back.stories.values().next().unwrap();
+    let (_, para_chars) = back.styles.resolve_para(&s.paras[0]);
+    let run0 = back.styles.resolve_char(&para_chars, &s.chars[0].format);
+    let run1 = back.styles.resolve_char(&para_chars, &s.chars[1].format);
+    assert_eq!(run0.ruby, "para_ru");
+    assert_eq!(run0.conditions, vec!["ParaCond"]);
+    assert_eq!(run1.ruby, "char_ru");
+    assert_eq!(run1.conditions, vec!["CharCond"]);
+}

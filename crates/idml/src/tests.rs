@@ -5251,11 +5251,47 @@ fn drop_shadow_local_angle_survives_use_global_light_round_trip() {
 }
 
 #[test]
+fn dormant_zero_distance_drop_shadow_angle_survives_round_trip() {
+    let mut doc = small_doc();
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut doc.spreads[0]).items[0]).effects.drop_shadow =
+        designcraft_doc::DropShadow { on: false, angle: 45.0, distance: 0.0, global_light: false, ..Default::default() };
+    let styles = std::sync::Arc::make_mut(&mut doc.styles);
+    styles.object.push(designcraft_doc::ObjectStyle {
+        name: "DormantZeroDistanceStyle".into(),
+        based_on: None,
+        effects: Some(designcraft_doc::Effects {
+            drop_shadow: designcraft_doc::DropShadow { on: false, angle: 45.0, distance: 0.0, global_light: false, ..Default::default() },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let exported = export_idml(&doc);
+    let reopened = import_idml(&exported).unwrap();
+
+    let item_ds = &reopened.spreads[0].items[0].effects.drop_shadow;
+    assert!(!item_ds.on);
+    assert!(!item_ds.global_light);
+    assert!(item_ds.distance.abs() <= 1e-9, "got {}", item_ds.distance);
+    assert!((item_ds.angle - 45.0).abs() < 1e-6, "got {}", item_ds.angle);
+
+    let style_ds = &reopened.styles.object.iter().find(|s| s.name == "DormantZeroDistanceStyle").unwrap().effects.as_ref().unwrap().drop_shadow;
+    assert!(!style_ds.on);
+    assert!(!style_ds.global_light);
+    assert!(style_ds.distance.abs() <= 1e-9, "got {}", style_ds.distance);
+    assert!((style_ds.angle - 45.0).abs() < 1e-6, "got {}", style_ds.angle);
+}
+
+#[test]
 fn disabled_style_drop_shadow_does_not_leak_local_angle_label() {
     let designmap = r#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="8.0">
+        <idPkg:Preferences src="Resources/Preferences.xml"/>
         <idPkg:Styles src="Resources/Styles.xml"/>
         <idPkg:Spread src="Spreads/Spread_s.xml"/>
     </Document>"#;
+    let prefs = r#"<idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <TransparencyPreference GlobalLightAngle="120"/>
+    </idPkg:Preferences>"#;
     let styles = r#"<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
         <RootObjectStyleGroup Self="root">
           <ObjectStyle Self="ObjectStyle/DisabledShadow" Name="DisabledShadow">
@@ -5319,7 +5355,12 @@ fn disabled_style_drop_shadow_does_not_leak_local_angle_label() {
           </Rectangle>
         </Spread>
     </idPkg:Spread>"#;
-    let zip = zip_files(&[("designmap.xml", designmap), ("Resources/Styles.xml", styles), ("Spreads/Spread_s.xml", spread)]);
+    let zip = zip_files(&[
+        ("designmap.xml", designmap),
+        ("Resources/Preferences.xml", prefs),
+        ("Resources/Styles.xml", styles),
+        ("Spreads/Spread_s.xml", spread),
+    ]);
     let doc = import_idml(&zip).unwrap();
 
     let item0 = &doc.spreads[0].items[0].effects.drop_shadow;
@@ -6521,12 +6562,7 @@ fn object_style_effects_round_trip() {
     // The frame's effects are the style's, so it follows later edits of the style.
     let frames: Vec<_> = back.spreads[0].items.iter().filter(|i| i.object_style == "Photo").collect();
     assert_eq!(frames[0].effects, got);
-    let mut off_fx = frames[1].effects.clone();
-    assert!((off_fx.drop_shadow.angle - DropShadow::default().angle).abs() < 1e-6, "{:?}", off_fx.drop_shadow);
-    assert!((off_fx.drop_shadow.distance - DropShadow::default().distance).abs() < 1e-6, "{:?}", off_fx.drop_shadow);
-    off_fx.drop_shadow.angle = DropShadow::default().angle;
-    off_fx.drop_shadow.distance = DropShadow::default().distance;
-    assert_eq!(off_fx, Effects::default());
+    assert_eq!(frames[1].effects, Effects::default());
 }
 
 #[test]
@@ -8468,4 +8504,49 @@ fn overlay_styles_materialize_ruby_and_conditions_and_unused_styles_warn() {
     let plain_tail = at("tail");
     assert_eq!(plain_tail.ruby, "");
     assert!(plain_tail.conditions.is_empty());
+}
+
+#[test]
+fn drop_shadow_zero_and_near_zero_distance_preserve_angle_on_round_trip() {
+    use designcraft_doc::{DropShadow, Item, ItemId};
+    for (on, distance) in [(true, 0.0), (false, 1e-8)] {
+        let mut d = Document::new(&NewDocument::default());
+        let layer = d.default_layer();
+        let id = ItemId(d.alloc());
+        let mut r = Item::new(id, layer, Shape::Rectangle, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)));
+        r.effects.drop_shadow = DropShadow { on, distance, angle: 30.0, ..DropShadow::default() };
+        d.insert_item(SpreadRef::Doc(0), r, None).unwrap();
+
+        let bytes = export_idml(&d);
+        let back = import_idml(&bytes).unwrap();
+        let ds = &back.spreads[0].items[0].effects.drop_shadow;
+        assert_eq!(ds.on, on, "on={on} distance={distance}");
+        assert!((ds.angle - 30.0).abs() < 1e-6, "on={on} distance={distance} got {ds:?}");
+    }
+}
+
+#[test]
+fn drop_shadow_use_global_light_without_preference_keeps_offset_angle() {
+    let designmap = r#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" Self="d">
+      <idPkg:Spread src="Spreads/Spread_s.xml"/>
+    </Document>"#;
+    let spread = r#"<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+      <Spread Self="s">
+        <Page Self="p" GeometricBounds="0 0 200 200" ItemTransform="1 0 0 1 0 0"/>
+        <Rectangle Self="r0" ItemTransform="1 0 0 1 0 0">
+          <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+            <PathPointType Anchor="0 0"/><PathPointType Anchor="0 100"/>
+            <PathPointType Anchor="100 100"/><PathPointType Anchor="100 0"/>
+          </PathPointArray></GeometryPathType></PathGeometry></Properties>
+          <TransparencySetting>
+            <DropShadowSetting Mode="Drop" XOffset="7" YOffset="7" UseGlobalLight="true"/>
+          </TransparencySetting>
+        </Rectangle>
+      </Spread>
+    </idPkg:Spread>"#;
+    let d = import_idml(&zip_files(&[("designmap.xml", designmap), ("Spreads/Spread_s.xml", spread)])).unwrap();
+    let ds = &d.spreads[0].items[0].effects.drop_shadow;
+    assert!(ds.on);
+    assert!(!ds.global_light, "no GlobalLightAngle preference in package, so offset angle wins");
+    assert!((ds.angle - 135.0).abs() < 1e-6, "{ds:?}");
 }

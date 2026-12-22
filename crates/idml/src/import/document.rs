@@ -243,13 +243,15 @@ impl<'r> Importer<'r> {
     pub(super) fn endnote_option(&mut self, e: &El) {
         let mut o = designcraft_doc::EndnoteOptions::default();
         if let Some(v) = e.get("StartEndnoteNumberAt").and_then(|v| v.trim().parse::<u32>().ok()) {
-            o.start_at = v.max(1);
+            o.start_at = v.clamp(1, 100_000);
         }
-        if let Some(v) = e.get("EndnotePrefix") {
-            o.prefix = v.to_string();
-        }
-        if let Some(v) = e.get("EndnoteSuffix") {
-            o.suffix = v.to_string();
+        if e.prop("ShowEndnotePrefixSuffix").as_deref().map(str::trim) != Some("NoPrefixSuffix") {
+            if let Some(v) = e.get("EndnotePrefix") {
+                o.prefix = v.to_string();
+            }
+            if let Some(v) = e.get("EndnoteSuffix") {
+                o.suffix = v.to_string();
+            }
         }
         if let Some(v) = e.get("EndnoteSeparatorText") {
             o.separator = v.to_string();

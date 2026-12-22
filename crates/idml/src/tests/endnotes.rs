@@ -623,3 +623,123 @@ fn index_cross_references_stay_out_of_the_endnote_story() {
     assert_eq!(refs, 1, "the See cross-reference is kept");
     assert_eq!(body(&d).index_refs.len(), 1, "in the body story");
 }
+
+#[test]
+fn designmap_places_endnote_option_with_preferences_before_layers_and_stories() {
+    let mut d = Document::new(&NewDocument::default());
+    let lid = d.default_layer();
+    let (_, sid) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(40.0, 40.0, 400.0, 400.0), lid, "Body", ParaFormat::default()).unwrap();
+    d.story_mut(sid).unwrap().insert_endnote(4, "Note.", ParaFormat::default());
+    let (_, esid) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(40.0, 450.0, 400.0, 400.0), lid, "", ParaFormat::default()).unwrap();
+    d.endnote_story = Some(esid);
+    d.sync_endnote_story();
+    let bytes = export_idml(&d);
+    let map = zip_text(&bytes, "designmap.xml");
+    let prefs = map.find("<idPkg:Preferences ").expect("Preferences include");
+    let opt = map.find("<EndnoteOption ").expect("EndnoteOption");
+    let layer = map.find("<Layer ").expect("Layer");
+    let story = map.find("<idPkg:Story ").expect("Story include");
+    assert!(prefs < opt && opt < layer && layer < story, "designmap order: {map}");
+}
+
+#[test]
+fn show_endnote_prefix_suffix_and_start_at_clamp() {
+    let option = r#"<EndnoteOption EndnoteTitle="Notes" StartEndnoteNumberAt="250000" EndnoteSeparatorText="&#x9;" EndnotePrefix="[" EndnoteSuffix="]"><Properties><EndnoteNumberingStyle type="enumeration">Arabic</EndnoteNumberingStyle><ShowEndnotePrefixSuffix type="enumeration">NoPrefixSuffix</ShowEndnotePrefixSuffix></Properties></EndnoteOption>"#;
+    let refs = [r#"<Endnote Self="en1" EndnoteTextRange="rg1"/>"#];
+    let ranges = [range("rg1", "en1", "Note one.")];
+    let mut d = import_idml(&package(&refs, &ranges.iter().map(String::as_str).collect::<Vec<_>>(), option)).unwrap();
+    assert_eq!(d.endnote_options.start_at, 100_000);
+    assert_eq!(d.endnote_options.prefix, "");
+    assert_eq!(d.endnote_options.suffix, "");
+
+    d.endnote_options.start_at = 200_000;
+    let empty_bytes = export_idml(&d);
+    let empty_map = zip_text(&empty_bytes, "designmap.xml");
+    assert!(empty_map.contains(r#"StartEndnoteNumberAt="100000""#), "{empty_map}");
+    assert!(empty_map.contains("<ShowEndnotePrefixSuffix type=\"enumeration\">NoPrefixSuffix</ShowEndnotePrefixSuffix>"), "{empty_map}");
+
+    d.endnote_options.prefix = "(".into();
+    let nonempty_bytes = export_idml(&d);
+    let nonempty_map = zip_text(&nonempty_bytes, "designmap.xml");
+    assert!(nonempty_map.contains("<ShowEndnotePrefixSuffix type=\"enumeration\">PrefixSuffixBoth</ShowEndnotePrefixSuffix>"), "{nonempty_map}");
+}
+
+#[test]
+fn non_range_content_in_endnote_story_is_cleaned_up_before_check() {
+    let link = r#"<HyperlinkURLDestination Self="u1" Name="Site" DestinationURL="https://example.com/" Hidden="false"/><Hyperlink Self="h1" Name="In endnote story" Source="hts_es" Visible="true" DestinationUniqueKey="1"><Properties><Destination type="object">u1</Destination></Properties></Hyperlink>"#;
+    let refs = [r#"<Endnote Self="en1" EndnoteTextRange="rg1"/>"#];
+    let ranges = [range("rg1", "en1", "Body note.")];
+    let extra = format!(
+        r#"{FRAME_CSR}<Content>Stray </Content>{INLINE_FRAME}<HyperlinkTextSource Self="hts_es" Name="In endnote story" Hidden="false">{FRAME_CSR}<Content>stray link</Content></CharacterStyleRange></HyperlinkTextSource><Endnote Self="en_self" EndnoteTextRange="rg_self"/></CharacterStyleRange><EndnoteRange Self="rg_self" SourceEndnote="en_self">{FRAME_CSR}<Content><?ACE 4?>	Self note.</Content></CharacterStyleRange></EndnoteRange>"#
+    );
+    let bytes = package_parts(&refs, &ranges.iter().map(String::as_str).collect::<Vec<_>>(), link, |name, s| match name {
+        "Stories/Story_e1.xml" => s.replace("</ParagraphStyleRange>", &format!("{extra}</ParagraphStyleRange>")),
+        _ => s,
+    });
+    let r = crate::import_idml_report(&bytes, &|_| None).unwrap();
+    r.document.check().unwrap();
+    assert!(r.document.hyperlinks.is_empty(), "stray HyperlinkTextSource in IsEndnoteStory is dropped: {:?}", r.document.hyperlinks);
+    assert!(r.warnings.iter().any(|w| w.contains("en_self")), "{:?}", r.warnings);
+}
+
+#[test]
+fn unwritten_matches_export_for_cell_and_unframed_endnotes() {
+    let mut d = Document::new(&NewDocument::default());
+    let lid = d.default_layer();
+    let (_, esid) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(40.0, 450.0, 400.0, 400.0), lid, "", ParaFormat::default()).unwrap();
+    d.endnote_story = Some(esid);
+
+    // Unframed top-level story with an endnote: exported as an IDML endnote, unwritten == 0.
+    let unframed = designcraft_doc::StoryId(d.alloc());
+    let mut st = designcraft_doc::Story::with_text(unframed, "Unframed", ParaFormat::default());
+    st.insert_endnote(8, "Unframed note.", ParaFormat::default());
+    d.stories.insert(unframed, std::sync::Arc::new(st));
+    d.sync_endnote_story();
+    assert_eq!(crate::unwritten(&d).endnotes, 0);
+    let bytes = export_idml(&d);
+    let unframed_xml = zip_text(&bytes, &format!("Stories/Story_{}.xml", crate::export::uid(unframed.0)));
+    assert!(unframed_xml.contains("<Endnote "), "{unframed_xml}");
+    let endnote_xml = zip_text(&bytes, &format!("Stories/Story_{}.xml", crate::export::uid(esid.0)));
+    assert!(endnote_xml.contains("<EndnoteRange "), "{endnote_xml}");
+
+    // Table cell endnote: not exported as an IDML endnote, unwritten == 1.
+    let (_, framed) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(40.0, 40.0, 400.0, 400.0), lid, "", ParaFormat::default()).unwrap();
+    let tid = d.alloc();
+    let mut tbl = designcraft_doc::Table::new(tid, 1, 1, 0, 0, 100.0);
+    tbl.cells[0].text.text = "Cell".into();
+    tbl.cells[0].text.insert_endnote(4, "Cell note.", ParaFormat::default());
+    let st = d.story_mut(framed).unwrap();
+    st.text = designcraft_doc::TABLE_ANCHOR.to_string();
+    st.paras[0].table = Some(tid);
+    st.tables.insert(tid, std::sync::Arc::new(tbl));
+    assert_eq!(crate::unwritten(&d).endnotes, 1);
+    let bytes = export_idml(&d);
+    let framed_xml = zip_text(&bytes, &format!("Stories/Story_{}.xml", crate::export::uid(framed.0)));
+    assert!(!framed_xml.contains("<Endnote "), "cell endnote written as text, not <Endnote>: {framed_xml}");
+
+    // Missing endnote_story: unwritten counts the unframed story's endnote, export writes no dangling <Endnote>.
+    d.endnote_story = Some(designcraft_doc::StoryId(999_999));
+    assert_eq!(crate::unwritten(&d).endnotes, 2);
+    let bytes = export_idml(&d);
+    let unframed_xml = zip_text(&bytes, &format!("Stories/Story_{}.xml", crate::export::uid(unframed.0)));
+    assert!(!unframed_xml.contains("<Endnote "), "no dangling Endnote without endnote story: {unframed_xml}");
+}
+
+#[test]
+fn hyperlink_text_source_inside_endnote_range_is_rehomed_to_endnote_story() {
+    let link = r#"<HyperlinkURLDestination Self="u1" Name="Site" DestinationURL="https://example.com/" Hidden="false"/><Hyperlink Self="h1" Name="Note link" Source="hts_en" Visible="true" DestinationUniqueKey="1"><Properties><Destination type="object">u1</Destination></Properties></Hyperlink>"#;
+    let refs = [r#"<Endnote Self="en1" EndnoteTextRange="rg1"/>"#];
+    let range_with_link = format!(
+        r#"<EndnoteRange Self="rg1" SourceEndnote="en1">{FRAME_CSR}<Content><?ACE 4?>	See </Content></CharacterStyleRange><HyperlinkTextSource Self="hts_en" Name="Note link" Hidden="false">{FRAME_CSR}<Content>click</Content></CharacterStyleRange></HyperlinkTextSource></EndnoteRange>"#
+    );
+    let bytes = package(&refs, &[&range_with_link], link);
+    let r = crate::import_idml_report(&bytes, &|_| None).unwrap();
+    r.document.check().unwrap();
+    let esid = r.document.endnote_story.expect("endnote story");
+    assert_eq!(r.document.hyperlinks.len(), 1, "{:?}", r.warnings);
+    let designcraft_doc::HyperlinkSource::Text { story, start, end } = r.document.hyperlinks[0].source else {
+        panic!("expected text hyperlink source, got {:?}", r.document.hyperlinks[0].source);
+    };
+    assert_eq!(story, esid);
+    assert_eq!(&r.document.stories[&esid].text[start..end], "click");
+}

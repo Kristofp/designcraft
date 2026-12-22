@@ -95,8 +95,7 @@ impl<'a> Ex<'a> {
         let mut c = self.csr_el(f);
         // Only a story of the document lists its endnotes in the endnote story; a reference in a table cell's or a
         // footnote's text would point at a range that isn't written, so it keeps its number as text, as without one.
-        let listed = self.d.stories.get(&s.id).is_some_and(|top| std::ptr::eq(top.as_ref(), s));
-        match s.endnotes.get(k).filter(|_| listed && self.d.endnote_story.is_some()) {
+        match s.endnotes.get(k).filter(|_| crate::exports_endnotes(self.d, s)) {
             Some(note) => {
                 let (en, rg) = endnote_ids(s.id.0, note.id);
                 c.set("Position", names::position_out(designcraft_doc::Position::Superscript));
@@ -123,16 +122,18 @@ impl<'a> Ex<'a> {
             Node::El(e)
         };
         let mut props = El::new("Properties");
+        let show_prefix_suffix = if o.prefix.is_empty() && o.suffix.is_empty() { "NoPrefixSuffix" } else { "PrefixSuffixBoth" };
         props.children = vec![
             prop("EndnoteNumberingStyle", names::number_style_out(o.style)),
             prop("RestartEndnoteNumbering", "Continuous"),
             prop("EndnoteMarkerPositioning", names::note_marker_out(designcraft_doc::Position::Superscript)),
             prop("ScopeValue", "EndnoteDocumentScope"),
+            prop("ShowEndnotePrefixSuffix", show_prefix_suffix),
         ];
         let mut el = El::new("EndnoteOption")
             .attr("EndnoteTitle", &o.heading)
             .attr("EndnoteTitleStyle", names::style_self("ParagraphStyle", PARA_BUILTINS, &o.heading_style))
-            .attr("StartEndnoteNumberAt", o.start_at.max(1).to_string())
+            .attr("StartEndnoteNumberAt", o.start_at.clamp(1, 100_000).to_string())
             .attr("EndnoteTextStyle", names::style_self("ParagraphStyle", PARA_BUILTINS, &o.para_style))
             .attr("EndnoteSeparatorText", &o.separator)
             .attr("EndnotePrefix", &o.prefix)
@@ -148,8 +149,12 @@ impl<'a> Ex<'a> {
         el.set("IsEndnoteStory", "true");
         let d = self.d;
         let o = &d.endnote_options;
-        let entries: Vec<(designcraft_doc::StoryId, std::sync::Arc<designcraft_doc::Footnote>)> =
-            d.stories_in_page_order().into_iter().flat_map(|st| st.endnotes.iter().map(move |n| (st.id, n.clone()))).collect();
+        let entries: Vec<(designcraft_doc::StoryId, std::sync::Arc<designcraft_doc::Footnote>)> = d
+            .stories_in_page_order()
+            .into_iter()
+            .filter(|st| crate::exports_endnotes(d, st))
+            .flat_map(|st| st.endnotes.iter().map(move |n| (st.id, n.clone())))
+            .collect();
         let br = |this: &mut Self| {
             let mut c = this.csr_el(&CharFormat::default());
             c.push(El::new("Br"));

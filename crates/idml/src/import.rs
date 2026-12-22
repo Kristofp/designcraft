@@ -323,6 +323,14 @@ struct Importer<'r> {
     link_item_srcs: HashMap<String, String>,
     /// `HyperlinkTextSource` Self → the story and the byte range of the text it wrapped.
     link_text_srcs: HashMap<String, (StoryId, usize, usize)>,
+    /// Active `HyperlinkTextSource`s while reading an `EndnoteRange`.
+    endnote_range_links: Option<Vec<(String, usize, usize)>>,
+    /// `EndnoteRange` Self → its `HyperlinkTextSource`s and byte ranges within the range's text.
+    endnote_range_link_srcs: HashMap<String, Vec<(String, usize, usize)>>,
+    /// Attached endnote `HyperlinkTextSource` Self → (owner story, note id, start, end).
+    endnote_link_srcs: HashMap<String, (StoryId, u64, usize, usize)>,
+    /// `HyperlinkTextSource` Selfs inside an `EndnoteRange` that was dropped.
+    dropped_endnote_link_srcs: HashSet<String>,
     /// Hyperlink sources and text destinations found in a table cell's or a footnote's story.
     /// Those are built under `StoryId(0)`, a placeholder that is no story of the document, so a
     /// link recorded against it names a story nothing can look up and offsets into text that is
@@ -443,6 +451,10 @@ impl<'r> Importer<'r> {
             endnote_homes: HashMap::new(),
             link_item_srcs: HashMap::new(),
             link_text_srcs: HashMap::new(),
+            endnote_range_links: None,
+            endnote_range_link_srcs: HashMap::new(),
+            endnote_link_srcs: HashMap::new(),
+            dropped_endnote_link_srcs: HashSet::new(),
             nested_link_srcs: std::collections::HashSet::new(),
             nested_anchors: std::collections::HashSet::new(),
             link_dests: HashMap::new(),
@@ -713,6 +725,10 @@ impl<'r> Importer<'r> {
         }
         for (id, source) in pending_stories {
             let story = self.story_from_model(id, source, ParaFormat::default(), &CharAttrs::default(), &CharFormat::default());
+            if Some(id) == self.endnote_story {
+                self.forget_items_in(&story);
+                self.link_text_srcs.retain(|_, (sid, _, _)| *sid != id);
+            }
             self.stories.insert(id, story);
         }
         self.attach_endnotes();
@@ -903,6 +919,9 @@ impl<'r> Importer<'r> {
                 S::Item { id }
             } else if let Some(&(story, start, end)) = self.link_text_srcs.get(&src) {
                 S::Text { story, start, end }
+            } else if self.dropped_endnote_link_srcs.contains(&src) {
+                self.warnings.push(format!("hyperlink {label}: its source was in endnote text that was left out, so the link was dropped"));
+                continue;
             } else if self.nested_link_srcs.contains(&src) {
                 self.warnings.push(format!(
                     "hyperlink {label}: its source is text in a table cell or a footnote, which this importer cannot link yet, so the link was dropped"
@@ -984,7 +1003,7 @@ impl<'r> Importer<'r> {
             endnote_story: self.endnote_story,
             sections: std::mem::take(&mut self.sections),
             assets: std::mem::take(&mut self.assets),
-            hyperlinks: self.hyperlink_list(),
+            hyperlinks: Vec::new(),
             data_merge: Default::default(),
             bookmarks: vec![],
             user_words: vec![],
@@ -1001,6 +1020,35 @@ impl<'r> Importer<'r> {
             font_scope: 0,
             alpha_outlines: Vec::new(),
         };
+        if let [x, y] = root.get("ZeroPoint").map(nums).unwrap_or_default()[..]
+            && let Some(zp) = d.clamp_zero_point([x, y])
+        {
+            d.settings.zero_point = zp;
+        }
+        // Cross-reference text the format generates exactly is generated again; any other was
+        // typed over it and is kept (needs the destinations, resolved above).
+        d.drop_generated_xref_text();
+        // The endnote frame's text is generated from the endnotes, as DesignCraft shows it.
+        d.sync_endnote_story();
+        let endnote_links = std::mem::take(&mut self.endnote_link_srcs);
+        if !endnote_links.is_empty() {
+            if let Some(esid) = d.endnote_story {
+                let (_, spans) = d.endnote_text_spans(esid);
+                for (src_id, (owner_sid, note_id, start, end)) in endnote_links {
+                    if let Some((_, _, span)) = spans.iter().find(|(s, n, _)| *s == owner_sid && *n == note_id)
+                        && start < end
+                        && span.start + end <= span.end
+                    {
+                        self.link_text_srcs.insert(src_id, (esid, span.start + start, span.start + end));
+                    } else {
+                        self.dropped_endnote_link_srcs.insert(src_id);
+                    }
+                }
+            } else {
+                self.dropped_endnote_link_srcs.extend(endnote_links.into_keys());
+            }
+        }
+        d.hyperlinks = self.hyperlink_list();
         // A link from a frame anchored in text is kept -- it is in the document and goes back out
         // to IDML -- but PDF export finds a link's frame among the spreads' items, where an
         // anchored frame is not, so the PDF would leave it out without a word. Say so here.
@@ -1014,16 +1062,6 @@ impl<'r> Importer<'r> {
                 ));
             }
         }
-        if let [x, y] = root.get("ZeroPoint").map(nums).unwrap_or_default()[..]
-            && let Some(zp) = d.clamp_zero_point([x, y])
-        {
-            d.settings.zero_point = zp;
-        }
-        // Cross-reference text the format generates exactly is generated again; any other was
-        // typed over it and is kept (needs the destinations, resolved above).
-        d.drop_generated_xref_text();
-        // The endnote frame's text is generated from the endnotes, as DesignCraft shows it.
-        d.sync_endnote_story();
         Ok((d, std::mem::take(&mut self.warnings)))
     }
 }

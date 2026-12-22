@@ -65,7 +65,11 @@ impl<'r> Importer<'r> {
             // A cell's or a footnote's story is built under the `StoryId(0)` placeholder, so a
             // range recorded against it names no story of the document (noted in review).
             if id.0 == 0 {
-                self.nested_link_srcs.insert(me);
+                if let Some(endnote_links) = &mut self.endnote_range_links {
+                    endnote_links.push((me, start, end));
+                } else {
+                    self.nested_link_srcs.insert(me);
+                }
             } else {
                 self.link_text_srcs.insert(me, (id, start, end));
             }
@@ -129,10 +133,10 @@ impl<'r> Importer<'r> {
             link: None,
             file_link: None,
         };
-        if !endnote_refs.is_empty() && id.0 != 0 {
+        if !endnote_refs.is_empty() && id.0 != 0 && Some(id) != self.endnote_story {
             self.endnote_refs.push((id, endnote_refs));
         } else if !endnote_refs.is_empty() {
-            // A table cell's or a footnote's text (built under the placeholder id): DesignCraft has no endnotes there,
+            // A table cell's, a footnote's, or the endnote story's own text: DesignCraft has no endnotes there,
             // so the references are taken out, and `attach_endnotes` reports them with their text.
             let at: Vec<usize> = st.text.match_indices(designcraft_doc::ENDNOTE_REF).map(|(i, _)| i).collect();
             for i in at.into_iter().rev() {
@@ -325,10 +329,19 @@ impl<'r> Importer<'r> {
         }
         let source = craft_idml::model::Story::from_el(&crate::xml::to_craft(&container_el));
         let read = self.xref_order.len();
+        self.endnote_range_links = Some(Vec::new());
         let mut note = self.story_from_model(StoryId(0), source, pf.clone(), pchars, cf);
+        let mut links = self.endnote_range_links.take().unwrap_or_default();
         let sep = self.endnote_options.separator.clone();
         if !sep.is_empty() && note.text.starts_with(&sep) {
             note.delete(0..sep.len());
+            for (_, start, end) in &mut links {
+                *start = start.saturating_sub(sep.len());
+                *end = end.saturating_sub(sep.len());
+            }
+        }
+        if !links.is_empty() {
+            self.endnote_range_link_srcs.insert(me.clone(), links);
         }
         // The endnote's own cross-references, read after those of any story inside it: they are named by the range
         // until its text is attached, so their destinations can still be joined.
@@ -351,8 +364,13 @@ impl<'r> Importer<'r> {
         }
         for (me, range) in std::mem::take(&mut self.endnotes_left_out) {
             let key = range.filter(|r| self.endnote_ranges.contains_key(r)).or_else(|| by_source.get(&me).cloned());
-            if let Some((_, text)) = key.and_then(|r| self.endnote_ranges.remove(&r)) {
+            if let Some(r) = key
+                && let Some((_, text)) = self.endnote_ranges.remove(&r)
+            {
                 self.forget_items_in(&text);
+                if let Some(links) = self.endnote_range_link_srcs.remove(&r) {
+                    self.dropped_endnote_link_srcs.extend(links.into_iter().map(|(src, _, _)| src));
+                }
             }
             self.warnings
                 .push(format!("endnote {me} is in a table cell or a footnote, where DesignCraft has no endnotes, so it was left out with its text"));
@@ -364,9 +382,17 @@ impl<'r> Importer<'r> {
                     self.warnings.push(format!("endnote {me}: its text is not in the package, so the endnote is empty"));
                     continue;
                 };
-                self.endnote_homes.insert(r, (sid, k));
+                self.endnote_homes.insert(r.clone(), (sid, k));
                 if let Some(note) = self.stories.get_mut(&sid).and_then(|st| st.endnotes.get_mut(k)) {
+                    let note_id = note.id;
                     Arc::make_mut(note).text = text;
+                    if let Some(links) = self.endnote_range_link_srcs.remove(&r) {
+                        for (src_id, start, end) in links {
+                            if start < end {
+                                self.endnote_link_srcs.insert(src_id, (sid, note_id, start, end));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -374,6 +400,9 @@ impl<'r> Importer<'r> {
         left.sort_by(|a, b| a.0.cmp(&b.0));
         for (me, text) in left {
             self.forget_items_in(&text);
+            if let Some(links) = self.endnote_range_link_srcs.remove(&me) {
+                self.dropped_endnote_link_srcs.extend(links.into_iter().map(|(src, _, _)| src));
+            }
             self.warnings.push(format!("endnote text {me}: no reference in the text points to it, so it was dropped"));
         }
     }
@@ -381,7 +410,7 @@ impl<'r> Importer<'r> {
     /// Endnote text that is dropped takes its items with it, those in its footnotes and table cells included: their
     /// places in their stories' threads go, so no story keeps a frame that isn't in the document, and so do their
     /// names, so no hyperlink starts from one (it is reported as dropped with the text).
-    fn forget_items_in(&mut self, text: &Story) {
+    pub(super) fn forget_items_in(&mut self, text: &Story) {
         let mut gone = HashSet::new();
         items_in(text, &mut gone);
         if gone.is_empty() {

@@ -3276,4 +3276,15 @@ fn dotted_polyline_with_zero_length_trimmed_segment_does_not_hang_or_emit_zero_p
     d.insert_item(SpreadRef::Doc(0), item, None).unwrap();
     let s = uncompressed(&d, PdfOptions::default());
     assert!(!s.contains("[0 0]"), "zero dash pitch must never be emitted:\n{s}");
+    let strokes: Vec<_> = s
+        .split("[0 ")
+        .skip(1)
+        .filter(|chunk| chunk.split(']').next().is_some_and(|p| p.parse::<f64>().is_ok_and(|v| v > 0.0 && v.is_finite())))
+        .collect();
+    assert_eq!(strokes.len(), 1, "expected the non-zero-length dotted segment to be stroked in:\n{s}");
+    for chunk in strokes {
+        let pitch_str = chunk.split(']').next().expect("closing dash bracket");
+        assert!(chunk.starts_with(&format!("{pitch_str}]0 d")), "expected dash operator in:\n{s}");
+        assert!(chunk.split_whitespace().any(|tok| tok == "S"), "expected stroke operator S in:\n{s}");
+    }
 }

@@ -235,8 +235,9 @@ impl<'r> Importer<'r> {
         let stack = craft_idml::model::ObjectStyleStack::from_styles(&styles, reference.as_deref(), false);
         // Frames take these effects from the style's settings; the style itself keeps only its
         // drop shadow and feather.
-        if let Some(t) = stack.merged_child(&craft_idml::El::new("ObjectStyle"), "TransparencySetting") {
-            let s = craft_idml::model::TransparencySetting::from_el(&t);
+        let merged = stack.merged_child(&craft_idml::El::new("ObjectStyle"), "TransparencySetting");
+        if let Some(t) = &merged {
+            let s = craft_idml::model::TransparencySetting::from_el(t);
             let applied = [
                 ("Inner Shadow", s.inner_shadow.is_some_and(|v| v.applied)),
                 ("Outer Glow", s.outer_glow.is_some_and(|v| v.applied)),
@@ -251,8 +252,31 @@ impl<'r> Importer<'r> {
                 self.warnings.push(format!("object style {name}: {} are kept on its frames but not in the style", lost.join(", ")));
             }
         }
-        let t = stack.enabled_shadow_feather()?;
-        let t = crate::xml::from_craft(t);
+        let cat = stack.merged_child(&craft_idml::El::new("ObjectStyle"), "ObjectStyleObjectEffectsCategorySettings").map(crate::xml::from_craft);
+        let cat_enabled = |attr: &str| cat.as_ref().and_then(|c| c.boolean(attr)).unwrap_or(true);
+        let merged_el = merged.map(crate::xml::from_craft);
+        let enabled_sf = stack.enabled_shadow_feather().map(crate::xml::from_craft);
+        let had_enabled_sf = enabled_sf.is_some();
+        let mut t = enabled_sf.unwrap_or_else(|| El::new("TransparencySetting"));
+        if let Some(merged) = merged_el.as_ref() {
+            let shadow_on = |e: &El| e.prop("Mode").is_some_and(|m| m.trim() == "Drop");
+            let feather_on = |e: &El| e.prop("Mode").is_some_and(|m| !matches!(m.trim(), "" | "None"));
+            for (name, enabled, is_on) in [
+                ("DropShadowSetting", cat_enabled("EnableDropShadow"), shadow_on as fn(&El) -> bool),
+                ("FeatherSetting", cat_enabled("EnableFeather"), feather_on as fn(&El) -> bool),
+            ] {
+                if let Some(src) = merged.find(name) {
+                    if let Some(dst) = t.find_mut(name) {
+                        *dst = src.clone();
+                    } else if enabled && is_on(src) {
+                        t.push(src.clone());
+                    }
+                }
+            }
+        }
+        if !had_enabled_sf && t.children.is_empty() {
+            return None;
+        }
         let mut fx = Effects::default();
         self.effects_in(&t, &mut fx);
         Some(fx)

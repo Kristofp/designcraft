@@ -420,14 +420,17 @@ fn pdf_subsetted_document_fonts_are_skipped_when_system_font_exists() {
     let db = FontDb::with_font_dirs(vec![system]);
     let r = db.load_document_fonts(&folder, &|_| Ok(()));
     assert_eq!((r.faces, r.scope), (0, 0), "subsetted face skipped when installed system font matches");
+    assert!(r.skipped.iter().any(|s| s.contains("Subset-Sub.ttf")), "skipped subset should be recorded: {:?}", r.skipped);
     let face = db.scoped(r.scope).face(FAMILY, "Regular");
     assert!(face.covers('b') && matches!(face.source, FontSource::Installed(_)));
 
-    // Without a matching system font, the subsetted face is still loaded.
+    // Without a matching system font, the subsetted face is still loaded, and its unprefixed
+    // PostScript name resolves via postscript_face.
     let isolated = FontDb::with_font_dirs(vec![]);
     let r2 = isolated.load_document_fonts(&folder, &|_| Ok(()));
     assert_eq!(r2.faces, 1);
     assert!(isolated.scoped(r2.scope).face(FAMILY, "Regular").covers('a'));
+    assert_eq!(isolated.scoped(r2.scope).postscript_face("DocFontSubset-Regular"), Some((FAMILY.to_string(), "Regular".to_string())),);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -575,4 +578,29 @@ fn variable_font_instance_postscript_name_matches_postscript_face() {
     let var = crate::testing::with_fvar(&base, &[(*b"wght", 400.0, 400.0, 700.0, 256)], &[(257, Some(258), vec![500.0])]).unwrap();
     assert_eq!(db.add_font(var), 1);
     assert_eq!(db.postscript_face("DocFontVarPS-Medium"), Some(("DocFont VarPS".to_string(), "Medium".to_string())));
+}
+
+#[test]
+fn exact_postscript_match_wins_over_subset_prefix_alias() {
+    let root = temp_dir("exact-ps-over-subset");
+    let system = root.join("system");
+    let folder = root.join(DOCUMENT_FONTS_FOLDER);
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        system.join("ExactPS.ttf"),
+        font_with_names(&[(1, "DocFont ExactPS"), (2, "Regular"), (6, "DocFontShared-PS")], &['a', 'b']).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("SubsetPS.ttf"),
+        font_with_names(&[(1, "DocFont SubsetPS"), (2, "Regular"), (6, "ABCDEF+DocFontShared-PS")], &['a']).unwrap(),
+    )
+    .unwrap();
+    let db = FontDb::with_font_dirs(vec![system]);
+    let r = db.load_document_fonts(&folder, &|_| Ok(()));
+    assert_eq!(r.faces, 1);
+    let fonts = db.scoped(r.scope);
+    assert_eq!(fonts.postscript_face("DocFontShared-PS"), Some(("DocFont ExactPS".to_string(), "Regular".to_string())));
+    let _ = std::fs::remove_dir_all(&root);
 }

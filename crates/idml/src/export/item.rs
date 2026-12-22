@@ -332,6 +332,9 @@ impl<'a> Ex<'a> {
                 let pct = ((m * 100.0) * 1e6).round() / 1e6;
                 last_stop.set("Midpoint", craft_idml::value::num(pct));
             }
+            if let Some(ds_el) = transparency_el.find_mut("DropShadowSetting") {
+                set_drop_shadow_attrs(ds_el, ds);
+            }
             el.push(transparency_el);
         }
     }
@@ -343,7 +346,7 @@ impl<'a> Ex<'a> {
         let ds = &e.drop_shadow;
         if ds.on || all {
             let a = self.d.light_angle(ds.angle, ds.global_light).to_radians();
-            out.push(crate::xml::from_craft(
+            let mut ds_el = crate::xml::from_craft(
                 craft_idml::model::DropShadowValues {
                     mode: Some(if ds.on { "Drop" } else { "None" }.into()),
                     x_offset: Some(-ds.distance * a.cos()),
@@ -355,7 +358,9 @@ impl<'a> Ex<'a> {
                     blend_mode: Some(names::blend_out(ds.mode).into()),
                 }
                 .to_el(),
-            ));
+            );
+            set_drop_shadow_attrs(&mut ds_el, ds);
+            out.push(ds_el);
         }
         if e.feather > 0.0 || all {
             let corners = match e.feather_options.corners {
@@ -674,6 +679,13 @@ fn glow_technique_out(t: designcraft_doc::GlowTechnique) -> &'static str {
         designcraft_doc::GlowTechnique::Softer => "Softer",
         designcraft_doc::GlowTechnique::Precise => "Precise",
     }
+}
+
+fn set_drop_shadow_attrs(ds_el: &mut El, ds: &designcraft_doc::DropShadow) {
+    ds_el.set("Noise", names::num(ds.noise));
+    ds_el.set("KnockedOut", ds.knocked_out);
+    ds_el.set("UseGlobalLight", ds.global_light);
+    ds_el.set("HonorOtherEffects", ds.honor_other_effects);
 }
 
 #[cfg(test)]

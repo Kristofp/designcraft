@@ -4978,6 +4978,154 @@ fn drop_shadow_without_blend_mode_keeps_normal_for_legacy_exports_and_multiply_f
     }
 }
 
+fn assert_drop_shadow_extra(ds: &designcraft_doc::DropShadow, expected: (f64, bool, bool, bool)) {
+    assert_eq!((ds.noise, ds.knocked_out, ds.global_light, ds.honor_other_effects), expected);
+}
+
+fn assert_drop_shadow_xml_attrs(ds_el: &xml::El, noise: &str, knocked_out: &str, global_light: &str, honor: &str) {
+    assert_eq!(ds_el.get("Noise"), Some(noise));
+    assert_eq!(ds_el.get("KnockedOut"), Some(knocked_out));
+    assert_eq!(ds_el.get("UseGlobalLight"), Some(global_light));
+    assert_eq!(ds_el.get("HonorOtherEffects"), Some(honor));
+}
+
+#[test]
+fn drop_shadow_noise_knocked_out_global_light_and_honor_other_effects_round_trip() {
+    let designmap = r#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="8.0">
+        <idPkg:Preferences src="Resources/Preferences.xml"/>
+        <idPkg:Spread src="Spreads/Spread_s.xml"/>
+    </Document>"#;
+    let prefs = r#"<idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <TransparencyPreference BlendingSpace="RGB" GlobalLightAngle="45"/>
+    </idPkg:Preferences>"#;
+    let spread = r#"<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <Spread Self="s">
+          <Page Self="p" GeometricBounds="0 0 200 200" ItemTransform="1 0 0 1 0 0"/>
+          <Rectangle Self="r_custom" AppliedObjectStyle="ObjectStyle/$ID/[None]" ItemTransform="1 0 0 1 0 0">
+            <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+              <PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/>
+              <PathPointType Anchor="50 0" LeftDirection="50 0" RightDirection="50 0"/>
+              <PathPointType Anchor="50 50" LeftDirection="50 50" RightDirection="50 50"/>
+            </PathPointArray></GeometryPathType></PathGeometry></Properties>
+            <TransparencySetting>
+              <DropShadowSetting Mode="Drop" BlendMode="Multiply" Opacity="75" XOffset="12" YOffset="12" Size="10" EffectColor="Color/Black" Spread="0" Noise="12.5" KnockedOut="false" UseGlobalLight="true" HonorOtherEffects="true"/>
+            </TransparencySetting>
+          </Rectangle>
+          <Rectangle Self="r_issue" AppliedObjectStyle="ObjectStyle/$ID/[None]" ItemTransform="1 0 0 1 60 0">
+            <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+              <PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/>
+              <PathPointType Anchor="50 0" LeftDirection="50 0" RightDirection="50 0"/>
+              <PathPointType Anchor="50 50" LeftDirection="50 50" RightDirection="50 50"/>
+            </PathPointArray></GeometryPathType></PathGeometry></Properties>
+            <TransparencySetting>
+              <DropShadowSetting Mode="Drop" BlendMode="Multiply" Opacity="75" XOffset="12" YOffset="12" Size="10" EffectColor="Color/Black" Spread="0" Noise="0" KnockedOut="true" UseGlobalLight="false" HonorOtherEffects="false"/>
+            </TransparencySetting>
+          </Rectangle>
+        </Spread>
+    </idPkg:Spread>"#;
+    let zip = zip_files(&[("designmap.xml", designmap), ("Resources/Preferences.xml", prefs), ("Spreads/Spread_s.xml", spread)]);
+    let doc = import_idml(&zip).unwrap();
+    assert_eq!(doc.settings.global_light, 45.0);
+
+    let custom = &doc.spreads[0].items[0].effects.drop_shadow;
+    assert_drop_shadow_extra(custom, (12.5, false, true, true));
+    assert_eq!(doc.light_angle(custom.angle, custom.global_light), 45.0);
+    assert_drop_shadow_extra(&doc.spreads[0].items[1].effects.drop_shadow, (0.0, true, false, false));
+
+    let exported = export_idml(&doc);
+    let prefs_root = xml::parse(zip_text(&exported, "Resources/Preferences.xml").as_bytes()).unwrap();
+    assert_eq!(prefs_root.find("TransparencyPreference").and_then(|e| e.num("GlobalLightAngle")), Some(45.0));
+
+    let spread_root = xml::parse(zip_text(&exported, "Spreads/").as_bytes()).unwrap();
+    let rects: Vec<_> = spread_root.find("Spread").unwrap().find_all("Rectangle").collect();
+    let ds0 = rects[0].find("TransparencySetting").unwrap().find("DropShadowSetting").unwrap();
+    assert_drop_shadow_xml_attrs(ds0, "12.5", "false", "true", "true");
+    let expected_x = -custom.distance * 45.0_f64.to_radians().cos();
+    let expected_y = custom.distance * 45.0_f64.to_radians().sin();
+    assert!((ds0.num("XOffset").unwrap() - expected_x).abs() < 1e-6);
+    assert!((ds0.num("YOffset").unwrap() - expected_y).abs() < 1e-6);
+
+    let ds1 = rects[1].find("TransparencySetting").unwrap().find("DropShadowSetting").unwrap();
+    assert_drop_shadow_xml_attrs(ds1, "0", "true", "false", "false");
+
+    let reopened = import_idml(&exported).unwrap();
+    assert_eq!(reopened.settings.global_light, 45.0);
+    let custom2 = &reopened.spreads[0].items[0].effects.drop_shadow;
+    assert_drop_shadow_extra(custom2, (12.5, false, true, true));
+    assert_eq!(reopened.light_angle(custom2.angle, custom2.global_light), 45.0);
+    assert_drop_shadow_extra(&reopened.spreads[0].items[1].effects.drop_shadow, (0.0, true, false, false));
+}
+
+#[test]
+fn drop_shadow_extra_attrs_inherit_and_override_from_object_style() {
+    let designmap = r#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="8.0">
+        <idPkg:Styles src="Resources/Styles.xml"/>
+        <idPkg:Spread src="Spreads/Spread_s.xml"/>
+    </Document>"#;
+    let styles = r#"<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <RootObjectStyleGroup Self="root">
+          <ObjectStyle Self="ObjectStyle/StyledShadow" Name="StyledShadow">
+            <TransparencySetting>
+              <DropShadowSetting Mode="Drop" Size="8" Noise="25" KnockedOut="false" UseGlobalLight="true" HonorOtherEffects="true"/>
+            </TransparencySetting>
+            <ObjectStyleObjectEffectsCategorySettings EnableDropShadow="true"/>
+          </ObjectStyle>
+        </RootObjectStyleGroup>
+    </idPkg:Styles>"#;
+    let spread = r#"<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <Spread Self="s">
+          <Page Self="p" GeometricBounds="0 0 200 200" ItemTransform="1 0 0 1 0 0"/>
+          <Rectangle Self="r_inherited" AppliedObjectStyle="ObjectStyle/StyledShadow" ItemTransform="1 0 0 1 0 0">
+            <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+              <PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/>
+              <PathPointType Anchor="50 0" LeftDirection="50 0" RightDirection="50 0"/>
+              <PathPointType Anchor="50 50" LeftDirection="50 50" RightDirection="50 50"/>
+            </PathPointArray></GeometryPathType></PathGeometry></Properties>
+          </Rectangle>
+          <Rectangle Self="r_overridden" AppliedObjectStyle="ObjectStyle/StyledShadow" ItemTransform="1 0 0 1 60 0">
+            <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+              <PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/>
+              <PathPointType Anchor="50 0" LeftDirection="50 0" RightDirection="50 0"/>
+              <PathPointType Anchor="50 50" LeftDirection="50 50" RightDirection="50 50"/>
+            </PathPointArray></GeometryPathType></PathGeometry></Properties>
+            <TransparencySetting>
+              <DropShadowSetting Mode="Drop" Noise="5" KnockedOut="true" UseGlobalLight="false" HonorOtherEffects="false"/>
+            </TransparencySetting>
+          </Rectangle>
+        </Spread>
+    </idPkg:Spread>"#;
+    let zip = zip_files(&[("designmap.xml", designmap), ("Resources/Styles.xml", styles), ("Spreads/Spread_s.xml", spread)]);
+    let doc = import_idml(&zip).unwrap();
+
+    assert_drop_shadow_extra(&doc.spreads[0].items[0].effects.drop_shadow, (25.0, false, true, true));
+    assert_drop_shadow_extra(&doc.spreads[0].items[1].effects.drop_shadow, (5.0, true, false, false));
+    let style = &doc.styles.object.iter().find(|s| s.name == "StyledShadow").unwrap().effects.as_ref().unwrap().drop_shadow;
+    assert_drop_shadow_extra(style, (25.0, false, true, true));
+
+    let exported = export_idml(&doc);
+    let spread_root = xml::parse(zip_text(&exported, "Spreads/").as_bytes()).unwrap();
+    let rects: Vec<_> = spread_root.find("Spread").unwrap().find_all("Rectangle").collect();
+    assert_drop_shadow_xml_attrs(rects[0].find("TransparencySetting").unwrap().find("DropShadowSetting").unwrap(), "25", "false", "true", "true");
+    assert_drop_shadow_xml_attrs(rects[1].find("TransparencySetting").unwrap().find("DropShadowSetting").unwrap(), "5", "true", "false", "false");
+
+    let styles_root = xml::parse(zip_text(&exported, "Resources/Styles.xml").as_bytes()).unwrap();
+    let styled_shadow =
+        styles_root.find("RootObjectStyleGroup").unwrap().find_all("ObjectStyle").find(|s| s.get("Name") == Some("StyledShadow")).unwrap();
+    assert_drop_shadow_xml_attrs(
+        styled_shadow.find("TransparencySetting").unwrap().find("DropShadowSetting").unwrap(),
+        "25",
+        "false",
+        "true",
+        "true",
+    );
+
+    let reopened = import_idml(&exported).unwrap();
+    assert_drop_shadow_extra(&reopened.spreads[0].items[0].effects.drop_shadow, (25.0, false, true, true));
+    assert_drop_shadow_extra(&reopened.spreads[0].items[1].effects.drop_shadow, (5.0, true, false, false));
+    let style2 = &reopened.styles.object.iter().find(|s| s.name == "StyledShadow").unwrap().effects.as_ref().unwrap().drop_shadow;
+    assert_drop_shadow_extra(style2, (25.0, false, true, true));
+}
+
 #[test]
 fn imports_shadows_glows_bevel_and_satin_with_indesign_defaults() {
     // Each setting as InDesign writes it: only the values that differ from its defaults.

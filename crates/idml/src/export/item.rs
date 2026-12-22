@@ -317,7 +317,23 @@ impl<'a> Ex<'a> {
                     }
                 }),
             };
-            el.push(crate::xml::from_craft(transparency.to_el(&uid(it.id.0))));
+            let mut transparency_el = crate::xml::from_craft(transparency.to_el(&uid(it.id.0)));
+            if gf.on
+                && let Some(gf_el) = transparency_el.find_mut("GradientFeatherSetting")
+                && let Some(last_stop) = gf_el
+                    .children
+                    .iter_mut()
+                    .filter_map(|n| match n {
+                        crate::xml::Node::El(e) if e.local() == "OpacityGradientStop" => Some(e),
+                        _ => None,
+                    })
+                    .last()
+            {
+                let m = gf.effective_midpoint();
+                let pct = ((m * 100.0) * 1e6).round() / 1e6;
+                last_stop.set("Midpoint", craft_idml::value::num(pct));
+            }
+            el.push(transparency_el);
         }
     }
 

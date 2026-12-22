@@ -75,8 +75,9 @@ pub use import::{
 pub struct Unwritten {
     /// Editorial notes (Type › Notes): not written at all.
     pub editorial_notes: usize,
-    /// Endnotes: their text stays in the endnote frame as plain text, numbers included, but the
-    /// references and the notes themselves are gone.
+    /// Endnotes of a document without an endnote frame: each reference is written as its number,
+    /// superscript, and the endnote's text isn't written. With an endnote frame they are written as
+    /// IDML endnotes and not counted.
     pub endnotes: usize,
     /// User hyphenation exceptions: not written at all, so the words they cover can break
     /// differently when the package is opened again.
@@ -90,14 +91,25 @@ impl Unwritten {
     }
 }
 
-/// What [`export_idml`] leaves out of `d`. Editorial notes and endnotes are anchored only in
-/// stories (not in table cells or footnotes), so the stories are all there is to count;
-/// hyphenation exceptions belong to the document.
+/// Whether `s`'s endnotes are exported as IDML `<Endnote>` / `<EndnoteRange>` elements.
+pub(crate) fn exports_endnotes(d: &designcraft_doc::Document, s: &designcraft_doc::Story) -> bool {
+    let Some(esid) = d.endnote_story else { return false };
+    s.id != esid && d.stories.contains_key(&esid) && d.stories.get(&s.id).is_some_and(|top| std::ptr::eq(top.as_ref(), s))
+}
+
+fn unwritten_endnotes(d: &designcraft_doc::Document, s: &designcraft_doc::Story) -> usize {
+    let own = if exports_endnotes(d, s) { 0 } else { s.endnotes.len() };
+    let in_cells: usize = s.tables.values().flat_map(|t| &t.cells).map(|c| unwritten_endnotes(d, &c.text)).sum();
+    let in_notes: usize = s.notes.iter().chain(&s.endnotes).map(|n| unwritten_endnotes(d, &n.text)).sum();
+    own.saturating_add(in_cells).saturating_add(in_notes)
+}
+
+/// What [`export_idml`] leaves out of `d`.
 pub fn unwritten(d: &designcraft_doc::Document) -> Unwritten {
     let all = Unwritten { hyphenation_exceptions: d.hyphenation_exceptions.len(), ..Unwritten::default() };
     d.stories.values().fold(all, |u, st| Unwritten {
         editorial_notes: u.editorial_notes.saturating_add(st.editorial.len()),
-        endnotes: u.endnotes.saturating_add(st.endnotes.len()),
+        endnotes: u.endnotes.saturating_add(unwritten_endnotes(d, st)),
         ..u
     })
 }

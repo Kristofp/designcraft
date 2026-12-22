@@ -199,6 +199,13 @@ enum PendingDest {
     Page(String),
 }
 
+/// Where a cross-reference source is: a story's cross-reference `k`, or the one of an endnote's text, named by its
+/// `EndnoteRange` until the text is attached (`attach_endnotes`).
+pub(super) enum XrefAt {
+    Story(StoryId, usize),
+    Endnote(String, usize),
+}
+
 struct Importer<'r> {
     read_link: &'r dyn Fn(&str) -> Option<Vec<u8>>,
     /// Graphic `Self` → stand-in image for a linked file that can't be read.
@@ -280,6 +287,8 @@ struct Importer<'r> {
     /// Self ids of page items of a kind the importer does not read (buttons, EPS text, ...), so
     /// an `OverrideList` slot naming one is told apart from an id that names nothing.
     unread_item_ids: HashSet<String>,
+    /// Names of page items that were in endnote text left out of the document, so a link from one is reported as such.
+    dropped_items: HashSet<String>,
     assets: BTreeMap<AssetId, Arc<Asset>>,
     /// Content lookup for `assets`, so each placed graphic doesn't compare against every earlier one.
     asset_index: designcraft_doc::AssetIndex,
@@ -290,15 +299,38 @@ struct Importer<'r> {
     ctx: ItemCtx,
     sections: Vec<Section>,
     footnote_options: designcraft_doc::FootnoteOptions,
+    /// `designmap.xml` › `EndnoteOption`.
+    endnote_options: designcraft_doc::EndnoteOptions,
+    /// The story marked `IsEndnoteStory`: the endnote frame's.
+    endnote_story: Option<StoryId>,
+    /// Each `EndnoteRange` read (Self → its `SourceEndnote` and its text), for the references to take.
+    endnote_ranges: HashMap<String, (Option<String>, Story)>,
+    /// Each story's `Endnote` references in order: (its Self, its `EndnoteTextRange`).
+    endnote_refs: Vec<(StoryId, Vec<(String, Option<String>)>)>,
+    /// `Endnote` references in a table cell or a footnote, left out (DesignCraft has endnotes only in story text):
+    /// (its Self, its `EndnoteTextRange`), so their text is reported with them rather than as text without a reference.
+    endnotes_left_out: Vec<(String, Option<String>)>,
     /// Text destination Self → anchor id.
     anchor_ids: HashMap<String, u64>,
     /// Cross-reference source Self → (story, index in its cross-references).
-    xref_srcs: HashMap<String, (StoryId, usize)>,
+    xref_srcs: HashMap<String, XrefAt>,
+    /// The keys of `xref_srcs`, in the order they were read.
+    xref_order: Vec<String>,
+    /// Where each `EndnoteRange`'s text went: (the story, the endnote's place among its endnotes).
+    endnote_homes: HashMap<String, (StoryId, usize)>,
     /// `HyperlinkPageItemSource` Self → the page item's Self (#1446). Items are read after the
     /// hyperlinks are listed, so the names are resolved at the end, in [`Importer::finish`].
     link_item_srcs: HashMap<String, String>,
     /// `HyperlinkTextSource` Self → the story and the byte range of the text it wrapped.
     link_text_srcs: HashMap<String, (StoryId, usize, usize)>,
+    /// Active `HyperlinkTextSource`s while reading an `EndnoteRange`.
+    endnote_range_links: Option<Vec<(String, usize, usize)>>,
+    /// `EndnoteRange` Self → its `HyperlinkTextSource`s and byte ranges within the range's text.
+    endnote_range_link_srcs: HashMap<String, Vec<(String, usize, usize)>>,
+    /// Attached endnote `HyperlinkTextSource` Self → (owner story, note id, start, end).
+    endnote_link_srcs: HashMap<String, (StoryId, u64, usize, usize)>,
+    /// `HyperlinkTextSource` Selfs inside an `EndnoteRange` that was dropped.
+    dropped_endnote_link_srcs: HashSet<String>,
     /// Hyperlink sources and text destinations found in a table cell's or a footnote's story.
     /// Those are built under `StoryId(0)`, a placeholder that is no story of the document, so a
     /// link recorded against it names a story nothing can look up and offsets into text that is
@@ -401,16 +433,28 @@ impl<'r> Importer<'r> {
             page_index: HashMap::new(),
             item_ids: HashMap::new(),
             unread_item_ids: HashSet::new(),
+            dropped_items: HashSet::new(),
             assets: BTreeMap::new(),
             asset_index: designcraft_doc::AssetIndex::new(),
             linked_assets: HashMap::new(),
             ctx: ItemCtx { threads: Vec::new() },
             sections: Vec::new(),
             footnote_options: Default::default(),
+            endnote_options: Default::default(),
+            endnote_story: None,
+            endnote_ranges: HashMap::new(),
+            endnote_refs: Vec::new(),
+            endnotes_left_out: Vec::new(),
             anchor_ids: HashMap::new(),
             xref_srcs: HashMap::new(),
+            xref_order: Vec::new(),
+            endnote_homes: HashMap::new(),
             link_item_srcs: HashMap::new(),
             link_text_srcs: HashMap::new(),
+            endnote_range_links: None,
+            endnote_range_link_srcs: HashMap::new(),
+            endnote_link_srcs: HashMap::new(),
+            dropped_endnote_link_srcs: HashSet::new(),
             nested_link_srcs: std::collections::HashSet::new(),
             nested_anchors: std::collections::HashSet::new(),
             link_dests: HashMap::new(),
@@ -624,6 +668,10 @@ impl<'r> Importer<'r> {
             self.footnote_option(&e);
         }
         self.footnote_marks_label(root);
+        // Read before the stories: an endnote's text drops the separator these options name.
+        if let Some(e) = top.iter().filter(|node| node.kind == TopKind::Other).map(top_el).find(|e| e.local() == "EndnoteOption") {
+            self.endnote_option(&e);
+        }
         if let Some(e) = top_els_of(top, TopKind::EpubExportPreference).next() {
             self.epub_split(&e);
         }
@@ -664,19 +712,39 @@ impl<'r> Importer<'r> {
             if !source.text(|a| text_attrs::ace_char(&a.code().to_string())).is_empty() || has_body_objects(&source.children) {
                 self.stories_with_text.insert(id);
             }
+            if xsd_true(source.values.get("IsEndnoteStory")) {
+                // A document has one endnote story: the first marked one. Another keeps its text as an ordinary story.
+                if self.endnote_story.is_some() {
+                    let me = source.values.self_id().unwrap_or("?");
+                    self.warnings.push(format!("story {me} is marked as a second endnote story, so it was read as an ordinary story"));
+                } else {
+                    self.endnote_story = Some(id);
+                }
+            }
             pending_stories.push((id, source.clone()));
         }
         for (id, source) in pending_stories {
-            let story = self.story_from_model(id, source, ParaFormat::default());
+            let story = self.story_from_model(id, source, ParaFormat::default(), &CharAttrs::default(), &CharFormat::default());
+            if Some(id) == self.endnote_story {
+                self.forget_items_in(&story);
+                self.link_text_srcs.retain(|_, (sid, _, _)| *sid != id);
+            }
             self.stories.insert(id, story);
         }
+        self.attach_endnotes();
         (self.toc_styles, self.tocs) = self.tocs_of(top);
         self.place_index_xrefs();
         // Cross-references point at their hyperlink's destination.
         for h in top_els_of(top, TopKind::Hyperlink) {
             let (Some(src), Some(dest)) = (h.get("Source"), h.prop("Destination")) else { continue };
-            let (Some(&(sid, k)), Some(&target)) = (self.xref_srcs.get(src), self.anchor_ids.get(dest.trim())) else { continue };
-            if let Some(x) = self.stories.get_mut(&sid).and_then(|st| st.xrefs.get_mut(k)) {
+            let (Some(at), Some(&target)) = (self.xref_srcs.get(src), self.anchor_ids.get(dest.trim())) else { continue };
+            let x = match at {
+                XrefAt::Story(sid, k) => self.stories.get_mut(sid).and_then(|st| st.xrefs.get_mut(*k)),
+                XrefAt::Endnote(range, k) => self.endnote_homes.get(range).and_then(|&(sid, n)| {
+                    self.stories.get_mut(&sid).and_then(|st| st.endnotes.get_mut(n)).and_then(|note| Arc::make_mut(note).text.xrefs.get_mut(*k))
+                }),
+            };
+            if let Some(x) = x {
                 Arc::make_mut(x).target = target;
             }
         }
@@ -803,7 +871,9 @@ impl<'r> Importer<'r> {
         let index_xrefs = std::mem::take(&mut self.index_xrefs);
         if !index_xrefs.is_empty() {
             let mut moved = None;
-            if let Some((&sid, st)) = self.stories.iter_mut().find(|(_, s)| !s.text.is_empty()) {
+            // Not the endnote story: its text is generated from the endnotes, so markers put in it would go.
+            let endnote_story = self.endnote_story;
+            if let Some((&sid, st)) = self.stories.iter_mut().find(|(id, s)| Some(**id) != endnote_story && !s.text.is_empty()) {
                 let before = st.text.len();
                 for r in index_xrefs.into_iter().rev() {
                     st.insert_index_ref(0, r);
@@ -842,12 +912,16 @@ impl<'r> Importer<'r> {
             let source = if let Some(item) = self.link_item_srcs.get(&src) {
                 let Some(&id) = self.item_ids.get(item) else {
                     let item = item.clone();
-                    self.warnings.push(format!("hyperlink {label}: its page item {item} is not in the package, so the link was dropped"));
+                    let why = if self.dropped_items.contains(&item) { "was in endnote text that was left out" } else { "is not in the package" };
+                    self.warnings.push(format!("hyperlink {label}: its page item {item} {why}, so the link was dropped"));
                     continue;
                 };
                 S::Item { id }
             } else if let Some(&(story, start, end)) = self.link_text_srcs.get(&src) {
                 S::Text { story, start, end }
+            } else if self.dropped_endnote_link_srcs.contains(&src) {
+                self.warnings.push(format!("hyperlink {label}: its source was in endnote text that was left out, so the link was dropped"));
+                continue;
             } else if self.nested_link_srcs.contains(&src) {
                 self.warnings.push(format!(
                     "hyperlink {label}: its source is text in a table cell or a footnote, which this importer cannot link yet, so the link was dropped"
@@ -925,11 +999,11 @@ impl<'r> Importer<'r> {
             stroke_styles: std::mem::take(&mut self.stroke_styles),
             articles: vec![],
             xml: Default::default(),
-            endnote_options: Default::default(),
-            endnote_story: None,
+            endnote_options: std::mem::take(&mut self.endnote_options),
+            endnote_story: self.endnote_story,
             sections: std::mem::take(&mut self.sections),
             assets: std::mem::take(&mut self.assets),
-            hyperlinks: self.hyperlink_list(),
+            hyperlinks: Vec::new(),
             data_merge: Default::default(),
             bookmarks: vec![],
             user_words: vec![],
@@ -946,6 +1020,35 @@ impl<'r> Importer<'r> {
             font_scope: 0,
             alpha_outlines: Vec::new(),
         };
+        if let [x, y] = root.get("ZeroPoint").map(nums).unwrap_or_default()[..]
+            && let Some(zp) = d.clamp_zero_point([x, y])
+        {
+            d.settings.zero_point = zp;
+        }
+        // Cross-reference text the format generates exactly is generated again; any other was
+        // typed over it and is kept (needs the destinations, resolved above).
+        d.drop_generated_xref_text();
+        // The endnote frame's text is generated from the endnotes, as DesignCraft shows it.
+        d.sync_endnote_story();
+        let endnote_links = std::mem::take(&mut self.endnote_link_srcs);
+        if !endnote_links.is_empty() {
+            if let Some(esid) = d.endnote_story {
+                let (_, spans) = d.endnote_text_spans(esid);
+                for (src_id, (owner_sid, note_id, start, end)) in endnote_links {
+                    if let Some((_, _, span)) = spans.iter().find(|(s, n, _)| *s == owner_sid && *n == note_id)
+                        && start < end
+                        && span.start + end <= span.end
+                    {
+                        self.link_text_srcs.insert(src_id, (esid, span.start + start, span.start + end));
+                    } else {
+                        self.dropped_endnote_link_srcs.insert(src_id);
+                    }
+                }
+            } else {
+                self.dropped_endnote_link_srcs.extend(endnote_links.into_keys());
+            }
+        }
+        d.hyperlinks = self.hyperlink_list();
         // A link from a frame anchored in text is kept -- it is in the document and goes back out
         // to IDML -- but PDF export finds a link's frame among the spreads' items, where an
         // anchored frame is not, so the PDF would leave it out without a word. Say so here.
@@ -959,14 +1062,6 @@ impl<'r> Importer<'r> {
                 ));
             }
         }
-        if let [x, y] = root.get("ZeroPoint").map(nums).unwrap_or_default()[..]
-            && let Some(zp) = d.clamp_zero_point([x, y])
-        {
-            d.settings.zero_point = zp;
-        }
-        // Cross-reference text the format generates exactly is generated again; any other was
-        // typed over it and is kept (needs the destinations, resolved above).
-        d.drop_generated_xref_text();
         Ok((d, std::mem::take(&mut self.warnings)))
     }
 }
